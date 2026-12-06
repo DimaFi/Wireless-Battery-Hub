@@ -23,6 +23,7 @@ HWND window = nullptr;
 UINT taskbarCreated = 0;
 std::mutex resultsMutex;
 std::vector<DeviceStatus> pending, visible;
+bool hasPending = false;
 NOTIFYICONDATAW tray{};
 bool trayAdded = false;
 std::wstring lastTip;
@@ -60,7 +61,12 @@ void UpdateTray(bool force = false) {
 }
 void MergeResults() {
     std::vector<DeviceStatus> next;
-    { std::lock_guard<std::mutex> lock(resultsMutex); next.swap(pending); }
+    {
+        std::lock_guard<std::mutex> lock(resultsMutex);
+        if (!hasPending) return;
+        next.swap(pending);
+        hasPending = false;
+    }
     for (auto& d : next) {
         if (!d.connected || !d.asleep || d.percent >= 0) continue;
         const auto old = std::find_if(visible.begin(), visible.end(),
@@ -78,7 +84,7 @@ DWORD WINAPI PollWorker(void*) {
         try {
             auto result = PollAllDevices();
             if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) break;
-            { std::lock_guard<std::mutex> lock(resultsMutex); pending.swap(result); }
+            { std::lock_guard<std::mutex> lock(resultsMutex); pending.swap(result); hasPending = true; }
             PostMessageW(window, kUpdated, 0, 0);
         } catch (...) {
             // Keep the last reading if the hardware backend fails.
