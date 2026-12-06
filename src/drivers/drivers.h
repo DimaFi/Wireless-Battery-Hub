@@ -8,6 +8,7 @@
 
 #include "../devices.h"
 #include "../hid.h"
+#include "cache.h"
 
 struct PollContext
 {
@@ -15,6 +16,7 @@ struct PollContext
     std::set<std::pair<USHORT, USHORT>> claimed;
     std::set<std::wstring> btContainers; // container ids PollBluetooth already reported
     std::vector<DeviceStatus> out;
+    DriverCache cache;
 
     bool IsClaimed(USHORT vid, USHORT pid) const { return claimed.count({vid, pid}) != 0; }
     void Claim(USHORT vid, USHORT pid) { claimed.insert({vid, pid}); }

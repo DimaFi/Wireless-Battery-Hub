@@ -1,6 +1,5 @@
 // Quantum 350 (0ECB:206B): JBL QuantumENGINE 2.9.4 registers BatteryLevelProp (HIDV1 GET 49)
 // and HIDV1WirelessConnectionStateProp (GET 68) for Q350TV1. Each returns one payload byte.
-// The Windows collection is documented in https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/issues/259
 //
 // JBL Quantum 520 / 650 / 850 / 950 (and X variants) headsets, vendor 0ECB, "HIDV3" protocol on the
 // vendor collection with usage page FF12 (64-byte reports: input 86, output 87, feature 88).

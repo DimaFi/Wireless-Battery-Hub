@@ -49,7 +49,6 @@ int Command(HidDev& d, BYTE cmd, BYTE target, std::vector<BYTE>& r) {
 }  // namespace
 
 void PollEndgame(PollContext& ctx) {
-    static std::map<std::wstring, const wchar_t*> lastName;  // by dongle path: the mouse only identifies itself while awake
     if (ctx.IsClaimed(kVid, kDongle4K)) return;
     for (const HidColl* c : ctx.Find(kVid, kDongle4K, [](const HidColl& c) { return c.page() == 0xFF01 && c.usage() == 0x0002 && c.featLen() >= 64; })) {
         HidDev d;
@@ -77,11 +76,10 @@ void PollEndgame(PollContext& ctx) {
             std::vector<BYTE> info;
             if (Command(d, 0x0E, 0x00, info) == 0x01 && info[16] == 0x67 && info[17] == 0x33) {
                 const wchar_t* n = MouseName((USHORT)(info[18] | (info[19] << 8)));
-                if (n) lastName[c->path] = n;
+                if (n) ctx.cache.endgameName = n;
             }
         }
-        auto it = lastName.find(c->path);
-        s.name = it != lastName.end() ? it->second : L"Endgame Gear 4k wireless mouse";
+        s.name = ctx.cache.endgameName ? ctx.cache.endgameName : L"Endgame Gear 4k wireless mouse";
         ctx.Add(s, kVid, kDongle4K);
         break;
     }

@@ -1,55 +1,138 @@
-// The Windows HID backend. Linux uses hid_linux.cpp instead; this file is compiled only when
-// _WIN32 is defined so the existing Windows behaviour is byte-for-byte unchanged.
+// Windows HID backend. Modified for Wireless Battery Hub, 2026-12-06.
 #ifdef _WIN32
 
 #include "hid.h"
+#include "core/win_handle.h"
 
 #include <setupapi.h>
+#include <winioctl.h>
 #include <hidclass.h>
+#include <objbase.h>
+#include <initguid.h>
+#include <devpkey.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
 
-std::vector<HidColl> EnumHid() {
-    std::vector<HidColl> out;
+namespace {
+thread_local HANDLE stopEvent = nullptr;
+
+struct DeviceInfoList {
+    HDEVINFO value;
+    ~DeviceInfoList() { if (value != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(value); }
+};
+
+struct PreparsedData {
+    PHIDP_PREPARSED_DATA value = nullptr;
+    ~PreparsedData() { if (value) HidD_FreePreparsedData(value); }
+};
+
+bool HasBatteryCaps(const HidColl& c, PHIDP_PREPARSED_DATA pp) {
+    for (auto type : {HidP_Feature, HidP_Input}) {
+        USHORT count = type == HidP_Feature ? c.caps.NumberFeatureValueCaps : c.caps.NumberInputValueCaps;
+        if (!count) continue;
+        std::vector<HIDP_VALUE_CAPS> caps(count);
+        if (HidP_GetValueCaps(type, caps.data(), &count, pp) != HIDP_STATUS_SUCCESS) continue;
+        for (USHORT i = 0; i < count; ++i) {
+            const auto& v = caps[i];
+            const USHORT usage = v.UsagePage == 0x06 ? 0x20 : 0x65;
+            if ((v.UsagePage == 0x06 || v.UsagePage == 0x85) &&
+                (v.IsRange ? v.Range.UsageMin <= usage && usage <= v.Range.UsageMax : v.NotRange.Usage == usage))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool FinishIo(HANDLE dev, OVERLAPPED& ov, DWORD& bytes, int timeout, bool preserveCompleted = false) {
+    HANDLE events[]{ov.hEvent, stopEvent};
+    DWORD wait = WaitForMultipleObjects(stopEvent ? 2 : 1, events, FALSE, static_cast<DWORD>(std::max(timeout, 0)));
+    if (wait == WAIT_OBJECT_0) return GetOverlappedResult(dev, &ov, &bytes, FALSE) != FALSE;
+    CancelIoEx(dev, &ov);
+    const bool completed = GetOverlappedResult(dev, &ov, &bytes, TRUE) != FALSE;
+    return preserveCompleted && wait == WAIT_TIMEOUT && completed && !HidStopping();
+}
+}
+
+void SetHidStopEvent(HANDLE stop) { stopEvent = stop; }
+bool HidStopping() { return stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0; }
+
+bool EnumHid(std::vector<HidColl>& out) {
     GUID hidGuid;
     HidD_GetHidGuid(&hidGuid);
-    HDEVINFO di = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (di == INVALID_HANDLE_VALUE) return out;
-    SP_DEVICE_INTERFACE_DATA ifd{ sizeof(ifd) };
-    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(di, nullptr, &hidGuid, i, &ifd); i++) {
+    DeviceInfoList list{SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)};
+    const auto di = list.value;
+    if (di == INVALID_HANDLE_VALUE) return false;
+    std::vector<HidColl> next;
+    for (DWORD i = 0; !HidStopping(); ++i) {
+        SP_DEVICE_INTERFACE_DATA ifd{sizeof(ifd)};
+        if (!SetupDiEnumDeviceInterfaces(di, nullptr, &hidGuid, i, &ifd)) {
+            if (GetLastError() != ERROR_NO_MORE_ITEMS) return false;
+            out.swap(next);
+            return true;
+        }
         DWORD need = 0;
         SetupDiGetDeviceInterfaceDetailW(di, &ifd, nullptr, 0, &need, nullptr);
         if (!need) continue;
         std::vector<BYTE> buf(need);
         auto det = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
         det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(di, &ifd, det, need, nullptr, nullptr)) continue;
-        HANDLE h = CreateFileW(det->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
+        SP_DEVINFO_DATA dd{sizeof(dd)};
+        if (!SetupDiGetDeviceInterfaceDetailW(di, &ifd, det, need, nullptr, &dd)) continue;
         HidColl c;
         c.path = det->DevicePath;
-        HIDD_ATTRIBUTES a{ sizeof(a) };
-        if (HidD_GetAttributes(h, &a)) { c.vid = a.VendorID; c.pid = a.ProductID; }
-        PHIDP_PREPARSED_DATA pp;
-        if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c.caps); HidD_FreePreparsedData(pp); }
-        CloseHandle(h);
+        const auto old = std::find_if(out.begin(), out.end(), [&](const HidColl& item) { return item.path == c.path; });
+        if (old != out.end()) {
+            next.push_back(*old);
+            continue;
+        }
+        WinHandle h(CreateFileW(c.path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+        if (!h) continue;
+        HIDD_ATTRIBUTES a{sizeof(a)};
+        PreparsedData pp;
+        if (!HidD_GetAttributes(h.get(), &a) || !HidD_GetPreparsedData(h.get(), &pp.value) ||
+            HidP_GetCaps(pp.value, &c.caps) != HIDP_STATUS_SUCCESS) continue;
+        c.vid = a.VendorID;
+        c.pid = a.ProductID;
+        c.standardBattery = HasBatteryCaps(c, pp.value);
+        for (bool manufacturer : {false, true}) {
+            wchar_t name[128]{};
+            const auto getString = manufacturer ? HidD_GetManufacturerString : HidD_GetProductString;
+            if (!getString(h.get(), name, sizeof(name) - sizeof(wchar_t))) continue;
+            auto& target = manufacturer ? c.manufacturer : c.product;
+            target = name;
+            while (!target.empty() && iswspace(target.back())) target.pop_back();
+        }
         std::wstring lower = c.path;
         for (auto& ch : lower) ch = towlower(ch);
-        size_t mi = lower.find(L"&mi_");
-        if (mi != std::wstring::npos) c.iface = (int)wcstol(lower.c_str() + mi + 4, nullptr, 16);
-        out.push_back(std::move(c));
+        const size_t mi = lower.find(L"&mi_");
+        if (mi != std::wstring::npos) c.iface = static_cast<int>(wcstol(lower.c_str() + mi + 4, nullptr, 16));
+        GUID container{};
+        DEVPROPTYPE type = 0;
+        wchar_t id[40]{};
+        if (SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_ContainerId, &type,
+                                      reinterpret_cast<PBYTE>(&container), sizeof(container), nullptr, 0) &&
+            type == DEVPROP_TYPE_GUID && StringFromGUID2(container, id, ARRAYSIZE(id)) &&
+            wcscmp(id, L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}") != 0 &&
+            wcscmp(id, L"{00000000-0000-0000-0000-000000000000}") != 0) {
+            c.physical = id;
+        } else {
+            const auto col = lower.find(L"&col");
+            if (col != std::wstring::npos) lower.erase(col, 6);
+            c.physical = std::move(lower);
+        }
+        next.push_back(std::move(c));
     }
-    SetupDiDestroyDeviceInfoList(di);
-    return out;
+    return false;
 }
 
 // ---- HidDev -----------------------------------------------------------------------------------
 
 bool HidDev::Open(const HidColl& c) {
     Close();
+    if (HidStopping()) return false;
     c_ = c;
     h_ = CreateFileW(c.path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                      FILE_FLAG_OVERLAPPED, nullptr);
@@ -59,6 +142,7 @@ bool HidDev::Open(const HidColl& c) {
 
 bool HidDev::OpenReadOnly(const HidColl& c) {
     Close();
+    if (HidStopping()) return false;
     c_ = c;
     h_ = CreateFileW(c.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     overlapped_ = true;
@@ -67,6 +151,7 @@ bool HidDev::OpenReadOnly(const HidColl& c) {
 
 bool HidDev::OpenFeatureOnly(const HidColl& c) {
     Close();
+    if (HidStopping()) return false;
     c_ = c;
     h_ = CreateFileW(c.path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     overlapped_ = false;
@@ -79,111 +164,94 @@ void HidDev::Close() {
 }
 
 bool HidDev::Write(const std::vector<BYTE>& data, int timeoutMs) {
-    if (!ok() || !overlapped_ || !c_.outLen() || data.empty()) return false;
+    if (HidStopping() || !ok() || !overlapped_ || !c_.outLen() || data.empty()) return false;
     std::vector<BYTE> buf(c_.outLen(), 0);
     memcpy(buf.data(), data.data(), std::min(buf.size(), data.size()));
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return false;
+    ov.hEvent = event.get();
     DWORD n = 0;
-    bool done = false;
-    if (WriteFile(h_, buf.data(), (DWORD)buf.size(), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(ov.hEvent, (DWORD)timeoutMs) == WAIT_OBJECT_0) {
-            done = GetOverlappedResult(h_, &ov, &n, FALSE) != FALSE;
-        } else {
-            CancelIo(h_);
-            done = GetOverlappedResult(h_, &ov, &n, TRUE) != FALSE;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    return done;
+    const bool immediate = WriteFile(h_, buf.data(), (DWORD)buf.size(), nullptr, &ov) != FALSE;
+    const bool done = immediate ? GetOverlappedResult(h_, &ov, &n, FALSE) != FALSE :
+                      GetLastError() == ERROR_IO_PENDING && FinishIo(h_, ov, n, timeoutMs);
+    return done && n == buf.size();
 }
 
 int HidDev::Read(std::vector<BYTE>& buf, int timeoutMs) {
-    if (!ok() || !overlapped_ || !c_.inLen()) return -1;
+    if (HidStopping() || !ok() || !overlapped_ || !c_.inLen()) return -1;
     std::vector<BYTE> tmp(c_.inLen(), 0);
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return -1;
+    ov.hEvent = event.get();
     DWORD got = 0;
-    bool done = false;
-    if (ReadFile(h_, tmp.data(), (DWORD)tmp.size(), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) {
-        if (timeoutMs > 0 && WaitForSingleObject(ov.hEvent, (DWORD)timeoutMs) == WAIT_OBJECT_0) {
-            done = GetOverlappedResult(h_, &ov, &got, FALSE) != FALSE;
-        } else {
-            CancelIo(h_);
-            done = GetOverlappedResult(h_, &ov, &got, TRUE) != FALSE;  // it may have completed meanwhile
-        }
-    }
-    CloseHandle(ov.hEvent);
-    if (!done || got == 0) return -1;
+    const bool immediate = ReadFile(h_, tmp.data(), (DWORD)tmp.size(), nullptr, &ov) != FALSE;
+    const bool done = immediate ? GetOverlappedResult(h_, &ov, &got, FALSE) != FALSE :
+                      GetLastError() == ERROR_IO_PENDING && FinishIo(h_, ov, got, timeoutMs, true);
+    if (!done || !got || got > tmp.size()) return -1;
     size_t off = tmp[0] == 0 ? 1 : 0;  // hidapi semantics: drop the "no report ID" byte
     buf.assign(tmp.begin() + off, tmp.begin() + got);
     return (int)buf.size();
 }
 
 int HidDev::SetOutputAndRead(const std::vector<BYTE>& data, std::vector<BYTE>& buf, int timeoutMs) {
-    if (!ok() || !overlapped_ || !c_.inLen() || !c_.outLen() || data.empty()) return -1;
+    if (HidStopping() || !ok() || !overlapped_ || !c_.inLen() || !c_.outLen() || data.empty()) return -1;
     std::vector<BYTE> out(c_.outLen(), 0);
     memcpy(out.data(), data.data(), std::min(out.size(), data.size()));
     std::vector<BYTE> tmp(c_.inLen(), 0);
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return -1;
+    ov.hEvent = event.get();
     DWORD got = 0;
-    bool done = false;
-    if (ReadFile(h_, tmp.data(), (DWORD)tmp.size(), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) {
-        bool sent = HidD_SetOutputReport(h_, out.data(), (ULONG)out.size()) != FALSE;
-        if (sent && timeoutMs > 0 && WaitForSingleObject(ov.hEvent, (DWORD)timeoutMs) == WAIT_OBJECT_0) {
-            done = GetOverlappedResult(h_, &ov, &got, FALSE) != FALSE;
-        } else {
-            CancelIo(h_);
-            done = GetOverlappedResult(h_, &ov, &got, TRUE) != FALSE && sent;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    if (!done || got == 0) return -1;
+    const bool immediate = ReadFile(h_, tmp.data(), (DWORD)tmp.size(), nullptr, &ov) != FALSE;
+    if (!immediate && GetLastError() != ERROR_IO_PENDING) return -1;
+    const bool sent = !HidStopping() && HidD_SetOutputReport(h_, out.data(), (ULONG)out.size());
+    const bool done = immediate ? GetOverlappedResult(h_, &ov, &got, FALSE) != FALSE :
+                      FinishIo(h_, ov, got, sent ? timeoutMs : 0, sent);
+    if (!sent || !done || !got || got > tmp.size()) return -1;
     size_t off = tmp[0] == 0 ? 1 : 0;
     buf.assign(tmp.begin() + off, tmp.begin() + got);
     return (int)buf.size();
 }
 
 void HidDev::Flush() {
-    if (ok()) HidD_FlushQueue(h_);
+    if (ok() && !HidStopping()) HidD_FlushQueue(h_);
 }
 
 bool HidDev::SetFeature(const std::vector<BYTE>& data) {
-    if (!ok() || !c_.featLen()) return false;
+    if (HidStopping() || !ok() || !c_.featLen() || data.empty()) return false;
     std::vector<BYTE> buf(c_.featLen(), 0);
     memcpy(buf.data(), data.data(), std::min(buf.size(), data.size()));
     return HidD_SetFeature(h_, buf.data(), (ULONG)buf.size()) != FALSE;
 }
 
 bool HidDev::GetFeature(BYTE reportId, std::vector<BYTE>& out) {
-    if (!ok() || !c_.featLen()) return false;
+    if (HidStopping() || !ok() || !c_.featLen()) return false;
     out.assign(c_.featLen(), 0);
     out[0] = reportId;
     return HidD_GetFeature(h_, out.data(), (ULONG)out.size()) != FALSE;
 }
 
 bool HidDev::GetInputReport(BYTE reportId, std::vector<BYTE>& out) {
-    if (!ok() || !c_.inLen()) return false;
+    if (HidStopping() || !ok() || !c_.inLen()) return false;
     out.assign(c_.inLen(), 0);
     out[0] = reportId;
     return HidD_GetInputReport(h_, out.data(), (ULONG)out.size()) != FALSE;
 }
 
 bool HidDev::GetFeatureByte(BYTE reportId, BYTE& value) {
-    if (!ok() || !overlapped_ || !reportId || c_.featLen() < 2) return false;
+    if (HidStopping() || !ok() || !overlapped_ || !reportId || c_.featLen() < 2) return false;
     BYTE report[] = {reportId, 0xff};
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return false;
+    WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!event) return false;
+    ov.hEvent = event.get();
     DWORD received = 0;
     BOOL done = DeviceIoControl(h_, IOCTL_HID_GET_FEATURE, report, sizeof(report),
                                 report, sizeof(report), &received, &ov);
-    if (!done && GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0) CancelIoEx(h_, &ov);
-        done = GetOverlappedResult(h_, &ov, &received, TRUE);
-    }
-    CloseHandle(ov.hEvent);
+    if (!done && GetLastError() == ERROR_IO_PENDING) done = FinishIo(h_, ov, received, 200);
     if (!done || received != sizeof(report) || report[0] != reportId) return false;
     value = report[1];
     return true;
@@ -192,14 +260,15 @@ bool HidDev::GetFeatureByte(BYTE reportId, BYTE& value) {
 // ---- helpers ----------------------------------------------------------------------------------
 
 std::wstring HidProduct(const HidColl& c) {
-    HANDLE h = CreateFileW(c.path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return L"";
-    wchar_t name[128] = {};
-    if (!HidD_GetProductString(h, name, sizeof(name) - sizeof(wchar_t))) name[0] = 0;
-    CloseHandle(h);
-    std::wstring s = name;
-    while (!s.empty() && iswspace(s.back())) s.pop_back();
-    return s;
+    return c.product;
+}
+
+std::wstring HidLiveProduct(const HidColl& c) {
+    if (HidStopping()) return {};
+    WinHandle h(CreateFileW(c.path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+    wchar_t name[128]{};
+    if (!h || !HidD_GetProductString(h.get(), name, sizeof(name) - sizeof(wchar_t))) return {};
+    return name;
 }
 
 std::wstring Hex4(USHORT v) {

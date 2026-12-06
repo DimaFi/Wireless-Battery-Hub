@@ -66,8 +66,8 @@ DeviceKind KindFromCategory(const std::wstring& c) {
 
 // Bluetooth LE keyboards that also expose a mouse collection (for the knob or macros), so
 // KindFromCollections would call them a mouse. Matched on the exact HID vid/pid seen on the LE link.
-//  * 3151:4013 Attack Shark K86 (Rongyuan firmware) over Bluetooth, from the reporter's --dump in
-//    krisgfx9/Wireless-Device-Battery-Monitor#168. Its USB ids are 3151:4011 / 4015 (OpenRGB issue 4074).
+//  * 3151:4013 Attack Shark K86 (Rongyuan firmware) over Bluetooth. Its USB IDs are
+//    3151:4011 / 4015 (OpenRGB issue 4074).
 DeviceKind KindFromBleIds(USHORT vid, USHORT pid) {
     if (vid == 0x3151 && pid == 0x4013) return DeviceKind::Keyboard;
     return DeviceKind::Other;
@@ -114,10 +114,11 @@ void PollGenericHid(PollContext& ctx) {
     for (const auto& c : ctx.colls)
         if (c.page() == 0x0D) digitizers.push_back({ c.vid, c.pid });
     for (const auto& c : ctx.colls) {
+        if (HidStopping()) return;
         if (ctx.IsClaimed(c.vid, c.pid)) continue;
         if (c.page() == 0x84 || c.page() == 0x85) continue;  // UPS / power supplies
         if (std::find(digitizers.begin(), digitizers.end(), std::make_pair(c.vid, c.pid)) != digitizers.end()) continue;
-        if (!c.caps.NumberFeatureValueCaps && !c.caps.NumberInputValueCaps) continue;
+        if (!c.standardBattery) continue;
         // Same physical device already shown with Windows' Bluetooth level (its HID field can read 0).
         if (!ctx.btContainers.empty() && ctx.btContainers.count(ContainerOf(c.path))) continue;
         HANDLE h = CreateFileW(c.path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -134,7 +135,8 @@ void PollGenericHid(PollContext& ctx) {
             if (HidP_GetValueCaps(type, vc.data(), &n, pp) != HIDP_STATUS_SUCCESS) continue;
             for (USHORT i = 0; i < n && pct < 0; i++) {
                 const auto& v = vc[i];
-                USAGE u = v.IsRange ? v.Range.UsageMin : v.NotRange.Usage;
+                USAGE u = v.IsRange ? (v.UsagePage == 0x06 ? 0x20 : 0x65) : v.NotRange.Usage;
+                if (v.IsRange && (u < v.Range.UsageMin || u > v.Range.UsageMax)) continue;
                 if (!IsBatteryUsage(v.UsagePage, u)) continue;
                 std::vector<BYTE> buf(len, 0);
                 buf[0] = v.ReportID;
@@ -147,7 +149,11 @@ void PollGenericHid(PollContext& ctx) {
                 // declaring a 0-255 range; Linux handles them with HID_BATTERY_QUIRK_PERCENT.
                 bool percentQuirk = c.vid == 0x05AC && val <= 100;
                 if (percentQuirk) pct = (int)val;
-                else if (v.LogicalMax > v.LogicalMin) pct = Clamp100((int)(((LONG)val - v.LogicalMin) * 100 / (v.LogicalMax - v.LogicalMin)));
+                else if (v.LogicalMax > v.LogicalMin) {
+                    const auto range = static_cast<std::int64_t>(v.LogicalMax) - v.LogicalMin;
+                    const auto sample = std::clamp<std::int64_t>(static_cast<LONG>(val), v.LogicalMin, v.LogicalMax);
+                    pct = static_cast<int>((sample - v.LogicalMin) * 100 / range);
+                }
                 else if (val <= 100) pct = (int)val;
             }
             if (pct >= 0) break;

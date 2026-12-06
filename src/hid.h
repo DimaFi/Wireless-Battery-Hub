@@ -9,8 +9,10 @@
 #include "platform_compat.h"
 
 #ifdef _WIN32
+extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
+}
 #else
 // Only the fields used by HidColl's accessors are needed by the portable drivers.
 struct HIDP_CAPS {
@@ -29,7 +31,10 @@ struct HIDP_CAPS {
 
 struct HidColl {
     std::wstring path;
-    std::wstring product;  // filled by the Linux backend from sysfs; unused on Windows
+    std::wstring product;
+    std::wstring manufacturer;
+    std::wstring physical;
+    bool standardBattery = true; // Windows sets this from the cached report descriptor
     USHORT vid = 0, pid = 0;
     int iface = -1;  // USB interface number (MI_xx in the path), -1 when unknown
     HIDP_CAPS caps{};
@@ -40,7 +45,17 @@ struct HidColl {
     USHORT featLen() const { return caps.FeatureReportByteLength; }
 };
 
-std::vector<HidColl> EnumHid();
+#ifdef _WIN32
+// Returns false for a failed census. The caller should keep its previous topology.
+bool EnumHid(std::vector<HidColl>& out);
+inline std::vector<HidColl> EnumHid() {
+    std::vector<HidColl> collections;
+    EnumHid(collections);
+    return collections;
+}
+void SetHidStopEvent(HANDLE stop);
+bool HidStopping();
+#endif
 
 class HidDev {
 public:
@@ -85,6 +100,9 @@ private:
 };
 
 std::wstring HidProduct(const HidColl& c);
+#ifdef _WIN32
+std::wstring HidLiveProduct(const HidColl& c);
+#endif
 std::wstring Hex4(USHORT v);
 int Clamp100(int v);
 int MapTo100(int v, int lo, int hi);  // linear map lo..hi -> 0..100, clamped

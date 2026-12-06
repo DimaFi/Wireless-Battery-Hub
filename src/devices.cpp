@@ -1,56 +1,16 @@
-// Modified for Wireless Battery Hub: USB-only polling, isolated settings, no reporting service.
-// Runs every driver in order. Vendor drivers go first and claim the devices they handle; the
-// generic fallbacks then only look at what is left.
+// Modified for Wireless Battery Hub, 2026-12-06. Scoped USB/HID polling.
+// Vendor drivers claim a product within this physical device before generic fallbacks.
 #include "devices.h"
-
-#include <algorithm>
-#include <cstdio>
-#include <cwchar>
-
 #include "drivers/drivers.h"
-#include "hid.h"
 
-namespace {
-
-// HKCU\Software\WirelessBattery\IgnoreDevices (REG_SZ): "VID:PID" pairs in hex, separated by spaces,
-// commas or semicolons (e.g. "28BD:0947, 046D:C547"). No driver ever opens those devices (issue #232).
-std::vector<std::pair<USHORT, USHORT>> IgnoredDevices() {
-    std::vector<std::pair<USHORT, USHORT>> out;
-    wchar_t buf[1024];
-    DWORD size = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryHub", L"IgnoreDevices", RRF_RT_REG_SZ, nullptr, buf, &size) !=
-        ERROR_SUCCESS)
-        return out;
-    for (const wchar_t* p = buf; *p;) {
-        unsigned vid = 0, pid = 0;
-        int used = 0;
-        if (swscanf(p, L" %x:%x%n", &vid, &pid, &used) == 2 && used > 0) {
-            out.push_back({ (USHORT)vid, (USHORT)pid });
-            p += used;
-        } else {
-            p++;
-        }
-        while (*p == L',' || *p == L';' || *p == L' ') p++;
-    }
-    return out;
-}
-
-}  // namespace
-
-std::vector<DeviceStatus> PollAllDevices() {
+std::vector<DeviceStatus> PollHidDevices(const std::vector<HidColl>& collections, DriverCache& cache) {
     PollContext ctx;
-    ctx.colls = EnumHid();
-    auto ignored = IgnoredDevices();
-    if (!ignored.empty())
-        ctx.colls.erase(std::remove_if(ctx.colls.begin(), ctx.colls.end(), [&](const HidColl& c) {
-                            return std::find(ignored.begin(), ignored.end(), std::make_pair(c.vid, c.pid)) != ignored.end();
-                        }),
-                        ctx.colls.end());
+    ctx.colls = collections;
+    ctx.cache = std::move(cache);
     PollGlorious(ctx);
     PollAula(ctx);       // before Kysona, which shares the 3554 vendor id and would probe it first
     PollDareu(ctx);
     PollDarmoshark(ctx);
-    PollAtkSerial(ctx);  // before Kysona, which shares the ATK vendor id
     PollAtkKeyboard(ctx);
     PollPulsar(ctx);     // before Kysona, which also scans the 3710 vendor id
     PollAtkBitmouse(ctx);  // before Kysona, which would probe the NK dongle with the wrong protocol
@@ -88,7 +48,6 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollMiscMice(ctx);
     PollFantech(ctx);
     PollRazerHeadsets(ctx);  // before the generic Razer driver, which shares the vendor id
-    PollBarracudaPro(ctx);   // before the generic Razer driver as well
     PollHyperX(ctx);
     PollLogitechG435(ctx);  // before the HID++ driver, which shares the vendor id
     PollAstro(ctx);
@@ -111,20 +70,16 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollBeitong(ctx);  // before the XInput fallback, which only sees the receiver as wired
     PollMoondrop(ctx);
     PollAlienware(ctx);
-    PollMaono(ctx);  // MAONO PD200W receiver (352F:040E), experimental battery query
     PollGenericHid(ctx);
-    PollXInput(ctx);
-    return ctx.out;
+    cache = std::move(ctx.cache);
+    return std::move(ctx.out);
 }
 
-std::wstring DumpHidCollections() {
-    std::wstring out = L"VID:PID    IF  UsagePg:Usage  In  Out Feat  Product\n";
-    for (const auto& c : EnumHid()) {
-        wchar_t line[160];
-        swprintf(line, 160, L"%04X:%04X  %2d  %04X:%04X    %3u %3u %3u   ", c.vid, c.pid, c.iface, c.page(), c.usage(), c.inLen(), c.outLen(),
-                 c.featLen());
-        out += line + HidProduct(c) + L"\n";
-    }
-    out += DumpXentaFrames();
-    return out;
+std::vector<DeviceStatus> PollSystemGamepads(const std::vector<DeviceStatus>& hidGamepads) {
+    PollContext ctx;
+    ctx.out = hidGamepads;
+    const auto previous = ctx.out.size();
+    PollXInput(ctx);
+    ctx.out.erase(ctx.out.begin(), ctx.out.begin() + previous);
+    return std::move(ctx.out);
 }

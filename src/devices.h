@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <cstdint>
 
 enum class DeviceKind { Other, Mouse, Headset, Keyboard, Gamepad, Phone };
 
@@ -19,10 +20,11 @@ struct DeviceStatus {
     int  millivolts = 0;       // battery voltage when reported (0 = unknown)
     int  graceSec   = 0;       // keep showing the last value this long if the device stops answering
     unsigned short vid = 0;    // USB / Bluetooth HID vendor id when known (picks the brand color)
+    std::wstring maker;        // USB manufacturer string when available
 };
 
-// Queries every supported device. Blocking (can take a second or two); call from a worker thread.
-std::vector<DeviceStatus> PollAllDevices();
-
-// Prints every HID collection (for adding support for new devices).
-std::wstring DumpHidCollections();
+struct HidColl;
+struct DriverCache;
+// A scope contains only the collections of one physical device.
+std::vector<DeviceStatus> PollHidDevices(const std::vector<HidColl>& collections, DriverCache& cache);
+std::vector<DeviceStatus> PollSystemGamepads(const std::vector<DeviceStatus>& hidGamepads);

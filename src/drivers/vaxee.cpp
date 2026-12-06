@@ -31,21 +31,6 @@ bool Query(HidDev& d, BYTE command, BYTE& value) {
 }  // namespace
 
 void PollVaxee(PollContext& ctx) {
-    // End the UI's sleeping-device grace period immediately when the physical
-    // USB device disappears (including moving the cable from receiver to mouse).
-    static std::map<std::wstring, DeviceStatus> lastGood;
-    for (auto it = lastGood.begin(); it != lastGood.end();) {
-        bool present = false;
-        for (const auto& c : ctx.colls)
-            if (c.path == it->first) { present = true; break; }
-        if (present) { ++it; continue; }
-        DeviceStatus gone = it->second;
-        gone.connected = false;
-        gone.percent = -1;
-        gone.charging = false;
-        ctx.out.push_back(gone);
-        it = lastGood.erase(it);
-    }
     for (const auto& product : ctx.Products(kVid)) {
         const USHORT pid = product.second;
         if (!Supported(pid)) continue;
@@ -70,7 +55,6 @@ void PollVaxee(PollContext& ctx) {
             s.graceSec = 1800;
             BYTE charging = 0;
             if (Query(d, 0x10, charging)) s.charging = charging != 0;
-            lastGood[c->path] = s;
             ctx.Add(s, kVid, pid);
             break;
         }

@@ -50,7 +50,7 @@ int ReadLevel(const HidColl& c) {
 }  // namespace
 
 void PollAudeze(PollContext& ctx) {
-    static std::map<USHORT, ULONGLONG> firstSeen;  // a headset reports 0% for a moment right after power-on
+    auto& firstSeen = ctx.cache.audezeFirstSeen;  // a headset can report 0% just after power-on
     for (const Model& m : kModels) {
         if (ctx.IsClaimed(kVid, m.pid)) continue;
         auto colls = ctx.Find(kVid, m.pid, [](const HidColl& c) { return c.page() == 0xFF13 && c.usage() == 0x0001 && c.inLen() > 0; });
@@ -58,7 +58,7 @@ void PollAudeze(PollContext& ctx) {
             firstSeen.erase(m.pid);
             continue;
         }
-        std::wstring product = HidProduct(*colls[0]);
+        std::wstring product = HidLiveProduct(*colls[0]);
         std::wstring lower = product;
         for (auto& ch : lower) ch = (wchar_t)towlower(ch);
         if (!m.cable && lower.size() >= 6 && lower.compare(lower.size() - 6, 6, L"dongle") == 0) {

@@ -402,10 +402,13 @@ void PollWraithW1(PollContext& ctx) {
             };
             auto listen = [&](int ms) {
                 ULONGLONG end = GetTickCount64() + ms;
-                while (!got && (LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+                while (!got && !HidStopping() && (LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
+                    const auto started = GetTickCount64();
                     for (auto& in : ins) {
                         if (in->Read(r, 50) >= 2 && r[0] == 0x09 && (r[1] & 0x7F) <= 100) { got = true; break; }
                     }
+                    // A removed device can fail immediately instead of consuming its read timeout.
+                    if (!got && GetTickCount64() - started < 5) break;
                 }
             };
             if (!ins.empty()) {

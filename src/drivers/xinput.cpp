@@ -21,6 +21,7 @@ using ABI::Windows::System::Power::BatteryStatus;
 } } } }
 #include <windows.devices.power.h>
 #include <windows.gaming.input.h>
+#include <array>
 
 namespace {
 
@@ -34,20 +35,25 @@ void Release(T*& p) {
 }
 
 IRawGameControllerStatics* Statics() {
-    static IRawGameControllerStatics* statics = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        RoInitialize(RO_INIT_MULTITHREADED);  // our poll thread; harmless if already initialised
-        const wchar_t* cls = L"Windows.Gaming.Input.RawGameController";
-        HSTRING name = nullptr;
-        if (SUCCEEDED(WindowsCreateString(cls, (UINT32)wcslen(cls), &name))) {
-            RoGetActivationFactory(name, __uuidof(IRawGameControllerStatics), (void**)&statics);
-            WindowsDeleteString(name);
+    struct Session {
+        IRawGameControllerStatics* statics = nullptr;
+        const HRESULT initialized = RoInitialize(RO_INIT_MULTITHREADED);
+        Session() {
+            if (FAILED(initialized)) return;
+            const wchar_t cls[] = L"Windows.Gaming.Input.RawGameController";
+            HSTRING name = nullptr;
+            if (SUCCEEDED(WindowsCreateString(cls, ARRAYSIZE(cls) - 1, &name))) {
+                RoGetActivationFactory(name, __uuidof(IRawGameControllerStatics), reinterpret_cast<void**>(&statics));
+                WindowsDeleteString(name);
+            }
         }
-        if (statics) Sleep(300);  // the controller list fills in asynchronously after first use
-    }
-    return statics;
+        ~Session() {
+            Release(statics);
+            if (SUCCEEDED(initialized)) RoUninitialize();
+        }
+    };
+    thread_local Session session;
+    return session.statics;
 }
 
 // Vendors whose controllers report a real battery through Windows.Gaming.Input:
@@ -96,13 +102,20 @@ int PollWgi(PollContext& ctx, int& thirdParty) {
                         if (p && len) s.name.assign(p, len);
                         WindowsDeleteString(dn);
                     }
+                    HSTRING id = nullptr;
+                    if (SUCCEEDED(raw2->get_NonRoamableId(&id)) && id) {
+                        UINT32 len = 0;
+                        const wchar_t* p = WindowsGetStringRawBuffer(id, &len);
+                        if (p && len) s.key = L"xbox:" + std::wstring(p, len);
+                        WindowsDeleteString(id);
+                    }
                     Release(raw2);
                 }
                 // GIP reports a generic "Xbox One Game Controller" for third-party pads.
                 if (vid == 0x3537) s.name = L"GameSir controller";
                 s.kind = DeviceKind::Gamepad;
                 s.via = L"Xbox Wireless / Bluetooth";
-                s.percent = Clamp100(r * 100 / f);
+                s.percent = static_cast<int>(100ll * (r < 0 ? 0 : r > f ? f : r) / f);
                 s.charging = st == ABI::Windows::System::Power::BatteryStatus_Charging;
                 ctx.Add(s, vid, pid);
                 added++;
@@ -122,26 +135,36 @@ int PollWgi(PollContext& ctx, int& thirdParty) {
 using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XINPUT_BATTERY_INFORMATION*);
 using GetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
-struct XInputApi { GetBatteryFn battery = nullptr; GetStateFn state = nullptr; };
+struct XInputApi {
+    GetBatteryFn battery = nullptr;
+    GetStateFn state = nullptr;
+    HMODULE module = nullptr;
 
-const XInputApi& LoadXInput() {
-    static XInputApi api = [] {
-        XInputApi a;
-        for (const wchar_t* dll : { L"xinput1_4.dll", L"xinput9_1_0.dll" }) {
-            if (HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-                a.battery = (GetBatteryFn)GetProcAddress(m, "XInputGetBatteryInformation");
-                a.state = (GetStateFn)GetProcAddress(m, "XInputGetState");
-                if (a.battery && a.state) break;
-            }
+    XInputApi() {
+        module = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (module) {
+            battery = reinterpret_cast<GetBatteryFn>(reinterpret_cast<void*>(GetProcAddress(module, "XInputGetBatteryInformation")));
+            state = reinterpret_cast<GetStateFn>(reinterpret_cast<void*>(GetProcAddress(module, "XInputGetState")));
         }
-        return a;
-    }();
-    return api;
-}
+    }
+
+    ~XInputApi() { if (module) FreeLibrary(module); }
+};
 
 }  // namespace
 
 void PollXInput(PollContext& ctx) {
+    static const XInputApi api;
+    if (!api.battery || !api.state) return;
+    std::array<bool, XUSER_MAX_COUNT> active{};
+    bool any = false;
+    for (DWORD user = 0; user < active.size(); ++user) {
+        XINPUT_STATE state{};
+        active[user] = api.state(user, &state) == ERROR_SUCCESS;
+        any |= active[user];
+    }
+    if (!any) return; // Avoid activating WinRT on machines without active XInput devices.
+
     // An Xbox controller on Bluetooth may already be listed with a real percentage.
     bool btXbox = false;
     for (auto& s : ctx.out) btXbox |= s.via == L"Bluetooth" && s.name.find(L"Xbox") != std::wstring::npos;
@@ -151,18 +174,15 @@ void PollXInput(PollContext& ctx) {
     // plugged in, so skip headsets when every precisely shown controller is third-party.
     bool skipHeadset = precise > 0 && thirdParty == precise;
 
-    const XInputApi& api = LoadXInput();
-    if (!api.battery || !api.state) return;
     auto query = [&](DWORD user, BYTE type, XINPUT_BATTERY_INFORMATION& bi) {
         bi = {};
         return api.battery(user, type, &bi) == ERROR_SUCCESS && bi.BatteryType != BATTERY_TYPE_DISCONNECTED &&
                bi.BatteryType != BATTERY_TYPE_WIRED;
     };
-    for (DWORD user = 0; user < 4; user++) {
+    for (DWORD user = 0; user < active.size(); ++user) {
         // The Xbox Wireless adapter answers battery queries for empty slots too (one controller
         // showed up as four "Medium" headsets), so only look at slots with a controller connected.
-        XINPUT_STATE state{};
-        if (api.state(user, &state) != ERROR_SUCCESS) continue;
+        if (!active[user]) continue;
         XINPUT_BATTERY_INFORMATION pad{};
         const bool hasPad = query(user, BATTERY_DEVTYPE_GAMEPAD, pad);
         for (BYTE type : { (BYTE)BATTERY_DEVTYPE_GAMEPAD, (BYTE)BATTERY_DEVTYPE_HEADSET }) {

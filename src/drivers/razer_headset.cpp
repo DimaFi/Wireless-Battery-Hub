@@ -46,7 +46,6 @@
 
 namespace {
 
-constexpr ULONGLONG kMinIntervalMs = 5 * 60 * 1000;
 
 std::vector<BYTE> Packet(BYTE dir, BYTE cls) {
     std::vector<BYTE> b(64, 0);
@@ -61,7 +60,7 @@ std::vector<BYTE> Packet(BYTE dir, BYTE cls) {
     return b;
 }
 
-bool Get(HidDev& d, BYTE cls, std::vector<BYTE>& reply) {
+[[maybe_unused]] bool Get(HidDev& d, BYTE cls, std::vector<BYTE>& reply) {
     if (!d.Write(Packet(0x80, cls))) return false;
     ULONGLONG end = GetTickCount64() + 600;
     while ((LONGLONG)end - (LONGLONG)GetTickCount64() > 0) {
@@ -72,10 +71,7 @@ bool Get(HidDev& d, BYTE cls, std::vector<BYTE>& reply) {
     return false;
 }
 
-struct Cached { ULONGLONG at = 0; DeviceStatus status; bool valid = false; };
-std::map<USHORT, Cached> g_cache;
 
-const wchar_t* Name(USHORT pid) { return (pid == 0x0576 || pid == 0x0577) ? L"Razer BlackShark V3 Pro" : L"Razer BlackShark V3"; }
 
 // ---- BlackShark V2 HyperSpeed: MediaTek vendor HID (NOT V2 Pro PA protocol) ----------------------
 // Based on justik13/razer-blackshark-v2-hyperspeed-webhid (MIT).
@@ -255,7 +251,7 @@ int PaQuery(HidDev& d, BYTE cmd) {
     return value;
 }
 
-void PollBlackSharkV2Pro2023(PollContext& ctx) {
+[[maybe_unused]] void PollBlackSharkV2Pro2023(PollContext& ctx) {
     const USHORT pid = 0x0555;
     if (ctx.IsClaimed(0x1532, pid)) return;
     auto colls = ctx.Find(0x1532, pid, [](const HidColl& c) { return c.page() == 0xFF00 && c.outLen() >= 64 && c.inLen() >= 16; });
@@ -388,7 +384,7 @@ private:
     bool macronix_ = false;
 };
 
-void PollBarracudaX(PollContext& ctx) {
+[[maybe_unused]] void PollBarracudaX(PollContext& ctx) {
     for (USHORT pid : { (USHORT)0x0550, (USHORT)0x0552 }) {
         if (ctx.IsClaimed(0x1532, pid)) continue;
         const bool macronix = pid == 0x0552;
@@ -449,11 +445,6 @@ void PollBlackSharkV3X(PollContext& ctx) {
         if (ctx.IsClaimed(0x1532, pid)) continue;
         auto colls = ctx.Find(0x1532, pid, [](const HidColl& c) { return c.iface == 0 && c.featLen() >= 64; });
         if (colls.empty()) continue;
-        Cached& cache = g_cache[pid];
-        if (cache.valid && GetTickCount64() - cache.at < kMinIntervalMs) {
-            ctx.Add(cache.status, 0x1532, pid);
-            continue;
-        }
         HidDev d;
         if (!d.OpenFeatureOnly(*colls[0])) continue;
         BYTE level = 0, charging = 0;
@@ -466,7 +457,6 @@ void PollBlackSharkV3X(PollContext& ctx) {
         s.via = pid == 0x057D ? L"2.4 GHz receiver" : L"USB cable";
         s.percent = level;
         s.charging = charging == 1;
-        cache = { GetTickCount64(), s, true };
         ctx.Add(s, 0x1532, pid);
     }
 }
@@ -475,37 +465,10 @@ void PollBlackSharkV3X(PollContext& ctx) {
 
 void PollRazerHeadsets(PollContext& ctx) {
     PollBlackSharkV2HyperSpeed(ctx);
-    PollBarracudaX(ctx);
     PollBlackSharkV2Pro2020(ctx);
-    PollBlackSharkV2Pro2023(ctx);
     PollBlackSharkV3X(ctx);
-    for (USHORT pid : { (USHORT)0x0576, (USHORT)0x0577, (USHORT)0x0579, (USHORT)0x057A }) {
-        if (ctx.IsClaimed(0x1532, pid)) continue;
-        auto colls = ctx.Find(0x1532, pid, [](const HidColl& c) { return c.iface == 5 && c.outLen() >= 64 && c.inLen() >= 15; });
-        if (colls.empty()) continue;
-        Cached& cache = g_cache[pid];
-        if (cache.valid && GetTickCount64() - cache.at < kMinIntervalMs) {
-            ctx.Add(cache.status, 0x1532, pid);
-            continue;
-        }
-        HidDev d;
-        if (!d.Open(*colls[0])) continue;
-        // Handshake the headset expects before reads (init, charging state on both links).
-        d.Write(Packet(0x00, 0x02));
-        d.Write(Packet(0x00, 0x2A));
-        d.Write(Packet(0x80, 0x2A));
-        Sleep(250);
-        d.Flush();
-        std::vector<BYTE> r;
-        if (!Get(d, 0x21, r) || r[13] > 100) continue;
-        DeviceStatus s;
-        s.key = L"blackshark:" + Hex4(pid);
-        s.name = Name(pid);
-        s.kind = DeviceKind::Headset;
-        s.via = L"2.4 GHz receiver";
-        s.percent = r[13];
-        s.charging = r[14] != 0;
-        cache = { GetTickCount64(), s, true };
-        ctx.Add(s, 0x1532, pid);
-    }
+    // These receivers require a remote-mode toggle or a wake handshake. Reserve their
+    // IDs so the generic vendor driver does not try a different protocol on them.
+    for (USHORT pid : {0x053A, 0x0550, 0x0552, 0x0555, 0x0576, 0x0577, 0x0579, 0x057A})
+        ctx.Claim(0x1532, pid);
 }

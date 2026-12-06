@@ -53,13 +53,6 @@ constexpr LegacyModel kLegacyModels[] = {
     { 0x0045, L"ASTRO A20 Wireless" },
 };
 
-struct CachedState {
-    int percent = -1;
-    bool charging = false;
-    bool docked = false;
-};
-std::map<USHORT, CachedState> g_cache;
-
 bool QueryLegacy(HidDev& d, BYTE cmd, BYTE& value) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         d.Flush();
@@ -103,23 +96,15 @@ bool PollLegacyCollection(const HidColl& c, const wchar_t* name, DeviceStatus& s
                 s.percent = pct;
                 s.charging = (bat & 0x80) != 0 || (docked && pct < 100);
                 if (docked) s.detail = L"docked";
-                g_cache[c.pid] = { s.percent, s.charging, docked };
                 return true;
             }
         }
         return true;
     }
 
-    // Exclusive lock held by Astro Command Center (UWP): keep the headset visible with cached reading.
+    // Let the monitor retain the last reading and label it stale when the collection is busy.
     s.connected = true;
-    auto it = g_cache.find(c.pid);
-    if (it != g_cache.end() && it->second.percent >= 0) {
-        s.percent = it->second.percent;
-        s.charging = it->second.charging;
-        s.detail = it->second.docked ? L"docked, Astro Command Center" : L"Astro Command Center";
-    } else {
-        s.detail = L"Astro Command Center";
-    }
+    s.detail = L"ASTRO Command Center";
     return true;
 }
 

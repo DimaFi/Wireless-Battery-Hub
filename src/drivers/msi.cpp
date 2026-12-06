@@ -18,9 +18,8 @@
 //
 // CLUTCH GM41 Lightweight Wireless (receiver 0DB0:0D4C, USB cable 0DB0:0D4B) has no query: its
 // collection (FF10:0006) only pushes A0 <raw> 07 <flags> 94 00 94 while the mouse moves, and <raw>
-// falls as the battery drains. Sources: DARL0K/Wireless-Device-Battery-Monitor PR #1 and
-// liamgibsonn/mouse-protocol PR #1 (USBPcap captures of MSI Center), so both GM41 ids and the
-// cable ids here are untested.
+// falls as the battery drains. Sources are USBPcap captures of MSI Center from DARL0K and
+// liamgibsonn/mouse-protocol PR #1. The GM41 IDs and cable IDs here are untested.
 #include "drivers.h"
 
 namespace {

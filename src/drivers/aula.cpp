@@ -39,7 +39,7 @@
 //  * Battery request: message 09 87 00 00 01 00. Reply: 87 00 00 01 00 02 <level> <flags>; the 02
 //    is constant (it does not change with charging). The keyboard also pushes FE 05 <level> <flags>
 //    on its own. <flags> is 0x10 while charging on the cable and 0x00 on battery.
-// From a USB capture of AULA Hub (Wireless-Device-Battery-Monitor issue #201); read-only.
+// From a USB capture of AULA Hub; read-only.
 #include "drivers.h"
 
 #include <algorithm>
